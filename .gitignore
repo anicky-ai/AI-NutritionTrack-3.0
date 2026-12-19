@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+venv_lama/
+.venv/
+runs/
+datasets/
+.ultralytics/
+*.log
+*.zip
+best_backup_*.pt
+yolo26s.pt

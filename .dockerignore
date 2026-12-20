@@ -17,3 +17,8 @@ datasets/
 *.zip
 best_backup_*.pt
 yolo26s.pt
+# Opsional: uncomment baris di bawah untuk skip best.pt (~19.4 MB) saat smoke-test build/RAM Railway.
+# Catatan: jika best.pt tidak ada di image, app/config.py -> resolve_yolo_model_path() akan fallback
+# ke "yolo26s.pt" (Ultralytics akan mencoba mengunduhnya saat startup jika belum tersedia).
+# best.pt
+

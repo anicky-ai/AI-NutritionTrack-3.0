@@ -24,4 +24,4 @@ RUN tr -d '\r' < requirements.txt | grep -viE '^(torch|torchvision|torchaudio|py
 
 COPY . .
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1

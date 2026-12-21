@@ -99,7 +99,7 @@ class HealthResponse(BaseModel):
 
 class GeminiDetectedItem(BaseModel):
     item_name: str
-    box_2d: List[int] = Field(..., min_length=4, max_length=4)
+    box_2d: List[int]
     confidence: float
     suggested_weight_g: float
     kcal_100g: float

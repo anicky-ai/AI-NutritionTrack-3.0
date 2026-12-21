@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -27,33 +28,31 @@ logger = logging.getLogger(__name__)
 GEMINI_MAX_IMAGE_SIDE = 768
 GEMINI_JPEG_QUALITY = 75
 GEMINI_MAX_ATTEMPT_TIMEOUT_SECONDS = 15.0
+GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 8192
 MAX_DETECTED_ITEMS = 12
 
-GEMINI_FOOD_PROMPT = """
-Anda adalah sistem deteksi komponen makanan, minuman, dan estimasi porsi yang CEPAT dan RINGKAS.
-Identifikasi komponen makanan dan minuman utama yang terlihat secara terpisah.
+GEMINI_FOOD_PROMPT = (
+    "Identifikasi komponen makanan dan minuman yang terlihat pada foto secara terpisah. "
+    f"Maksimal {MAX_DETECTED_ITEMS} komponen utama (prioritaskan karbohidrat, protein, sayur, buah, minuman, saus utama; "
+    "abaikan alat makan/meja/garnis kecil). Jangan batasi pada daftar tertentu; deteksi semua makanan/minuman yang terlihat. "
+    "Pecah menu gabungan menjadi komponen penyusunnya dengan nama singkat Bahasa Indonesia (maks. 3-4 kata). "
+    "Output WAJIB berupa JSON kompak satu baris tanpa indentasi, tanpa markdown, tanpa deskripsi panjang. "
+    'Field tiap item di "items": item_name, box_2d ([ymin,xmin,ymax,xmax] 0-1000), confidence (0-1), '
+    "suggested_weight_g (>0 gram), kcal_100g, protein_100g, carbs_100g, fat_100g, fiber_100g, sugar_100g, sodium_100g."
+)
 
-ATURAN WAJIB:
-1. BATAS JUMLAH ITEM: deteksi MAKSIMAL 12 komponen makanan/minuman utama yang paling dominan di piring
-   atau meja agar output JSON ringkas dan selesai cepat. Prioritaskan karbohidrat, protein, sayur, buah,
-   minuman, dan saus utama; abaikan garnis kecil atau remah.
-2. JANGAN menggabungkan komponen menjadi satu menu umum (contoh SALAH: "Nasi Campur", "Buddha Bowl").
-   Pecah menjadi komponen penyusunnya dengan nama singkat (maks. 3-4 kata, Bahasa Indonesia).
-3. Pisahkan per jenis: karbohidrat, protein, sayuran, kacang/biji, saus/dressing, buah, minuman, pendamping.
-4. Abaikan objek non-makanan (piring, mangkuk kosong, alat makan, meja, hiasan).
-5. Untuk SETIAP item wajib sertakan:
-   - "item_name": nama singkat spesifik Bahasa Indonesia.
-   - "box_2d": [ymin, xmin, ymax, xmax] integer skala 0-1000 serapat mungkin.
-   - "confidence": angka 0.5-1.0.
-   - "suggested_weight_g": estimasi berat porsi dalam GRAM (> 0; mis. nasi 150, ayam 110, telur/tempe 60, sambal 25, sayur 80, minuman 250).
-   - Gizi PER 100 GRAM: "kcal_100g", "protein_100g", "carbs_100g", "fat_100g", "fiber_100g", "sugar_100g", "sodium_100g".
-"""
+GEMINI_RETRY_FOOD_PROMPT = (
+    f"Keluarkan HANYA JSON kompak satu baris tanpa spasi/indentasi/markdown untuk maksimal {MAX_DETECTED_ITEMS} "
+    "komponen makanan/minuman yang terlihat (nama singkat Bahasa Indonesia). "
+    'Struktur: {"items":[{"item_name":"","box_2d":[0,0,1000,1000],"confidence":0.9,"suggested_weight_g":100,'
+    '"kcal_100g":150,"protein_100g":8,"carbs_100g":18,"fat_100g":5,"fiber_100g":1,"sugar_100g":1,"sodium_100g":200}]}.'
+)
 
 GEMINI_MINIMAL_JSON_INSTRUCTION = (
-    "\nFORMAT OUTPUT WAJIB: Kembalikan HANYA JSON valid tanpa markdown atau penjelasan tambahan dengan struktur "
-    '{"items": [{"item_name": "...", "box_2d": [ymin, xmin, ymax, xmax], "confidence": 0.9, '
-    '"suggested_weight_g": 100, "kcal_100g": 150, "protein_100g": 8, "carbs_100g": 18, '
-    '"fat_100g": 5, "fiber_100g": 1, "sugar_100g": 1, "sodium_100g": 200}]}.'
+    "\nFORMAT OUTPUT WAJIB: Kembalikan HANYA JSON kompak valid tanpa markdown atau penjelasan tambahan dengan struktur "
+    '{"items":[{"item_name":"...","box_2d":[ymin,xmin,ymax,xmax],"confidence":0.9,'
+    '"suggested_weight_g":100,"kcal_100g":150,"protein_100g":8,"carbs_100g":18,'
+    '"fat_100g":5,"fiber_100g":1,"sugar_100g":1,"sodium_100g":200}]}.'
 )
 
 # Names Gemini exposes that cannot serve multimodal generateContent for this task.
@@ -73,6 +72,13 @@ class _BudgetExhaustedError(TimeoutError):
     """Internal signal that the overall GEMINI_TIMEOUT_SECONDS budget is spent."""
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    parsed = safe_float(val, default)
+    if not math.isfinite(parsed):
+        return default
+    return parsed
+
+
 def _make_gemini_input_jpeg(image: Image.Image) -> bytes:
     """Resize longest edge to max 768px and encode as JPEG (quality=75); 0-1000 boxes stay valid."""
     prepared = image.convert("RGB") if image.mode != "RGB" else image.copy()
@@ -84,28 +90,109 @@ def _make_gemini_input_jpeg(image: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def _parse_gemini_json_list(raw_text: Optional[str]) -> Optional[List[Dict[str, Any]]]:
-    if not raw_text:
-        return None
-    cleaned = raw_text.strip()
+def _extract_finish_reason(response: Any) -> str:
+    """Safely extract finish_reason from candidates[0] as a normalized string."""
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return "NONE"
+    reason = getattr(candidates[0], "finish_reason", None)
+    if reason is None:
+        return "UNKNOWN"
+    name = getattr(reason, "name", None)
+    if name:
+        return str(name)
+    text = str(reason).strip()
+    if "." in text:
+        return text.rsplit(".", 1)[-1]
+    return text or "UNKNOWN"
+
+
+def _extract_raw_text(response: Any) -> str:
+    """Safely extract text from response.text with fallback to candidates[0].content.parts."""
+    try:
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text:
+            return text
+    except Exception:
+        pass
+
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return ""
+    content = getattr(candidates[0], "content", None)
+    parts = getattr(content, "parts", None) or []
+    chunks: List[str] = []
+    for part in parts:
+        if getattr(part, "thought", False):
+            continue
+        part_text = getattr(part, "text", None)
+        if isinstance(part_text, str) and part_text:
+            chunks.append(part_text)
+    return "".join(chunks)
+
+
+def _strip_markdown_fence(text: str) -> str:
+    cleaned = text.strip()
     if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].strip().startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned, count=1)
+        cleaned = re.sub(r"\s*```\s*$", "", cleaned, count=1)
+    return cleaned.strip()
 
-    parsed = json.loads(cleaned)
-    if isinstance(parsed, dict):
-        for value in parsed.values():
-            if isinstance(value, list):
-                parsed = value
-                break
 
-    if not isinstance(parsed, list):
+def parse_json_lenient(raw_text: Optional[str]) -> Any:
+    """Parse Gemini JSON output tolerantly: strip fences, extract {...}, and remove trailing commas."""
+    if raw_text is None or not raw_text.strip():
+        raise json.JSONDecodeError("Empty response text", raw_text or "", 0)
+
+    cleaned = _strip_markdown_fence(raw_text)
+    if not cleaned:
+        raise json.JSONDecodeError("Empty response text", raw_text, 0)
+
+    # Attempt 1: direct parse
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as first_err:
+        last_err = first_err
+
+    # Attempt 2: extract substring from first '{' to last '}'
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        candidate = cleaned[start : end + 1]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError as second_err:
+            last_err = second_err
+    else:
+        candidate = cleaned
+
+    # Attempt 3: strip trailing commas before '}' or ']'
+    repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+    try:
+        return json.loads(repaired)
+    except json.JSONDecodeError:
+        raise last_err
+
+
+def _clamp_box_2d(raw_box: Any) -> Optional[List[int]]:
+    """Clamp [ymin, xmin, ymax, xmax] to 0..1000, enforce ymin < ymax & xmin < xmax, drop invalid boxes."""
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
         return None
-    return [item for item in parsed if isinstance(item, dict)]
+    coords: List[int] = []
+    for val in raw_box:
+        num = _finite_float(val, float("nan"))
+        if not math.isfinite(num):
+            return None
+        coords.append(min(1000, max(0, int(round(num)))))
+
+    ymin, xmin, ymax, xmax = coords
+    if ymin > ymax:
+        ymin, ymax = ymax, ymin
+    if xmin > xmax:
+        xmin, xmax = xmax, xmin
+    if ymin >= ymax or xmin >= xmax or (ymax - ymin) < 2 or (xmax - xmin) < 2:
+        return None
+    return [ymin, xmin, ymax, xmax]
 
 
 def _extract_http_status(exc: Exception) -> Optional[int]:
@@ -160,27 +247,22 @@ def _model_priority(name: str, prefer_fast: bool = False) -> Tuple[int, float, i
 def build_yolo_context(yolo_items: List[Dict[str, Any]]) -> str:
     if not yolo_items:
         return (
-            "\nKONTEKS YOLO26: model lokal tidak mendeteksi satu pun dari 11 kelasnya pada foto ini. "
-            "Identifikasi semua item secara mandiri.\n"
+            "\nKONTEKS YOLO26: tidak ada deteksi dari 11 kelas lokal. "
+            "Identifikasi semua makanan/minuman yang terlihat secara mandiri.\n"
         )
-    lines = [
-        "\nKONTEKS YOLO26 (model lokal terlatih untuk 11 kelas makanan Indonesia; box presisi tetapi cakupan terbatas):"
-    ]
+    lines = ["\nKONTEKS YOLO26 (verifikasi item berikut dan tambahkan semua makanan/minuman lain yang terlihat):"]
     for idx, item in enumerate(yolo_items, start=1):
         lines.append(
-            f"- #{idx} {item.get('item_name')} (kelas {item.get('key')}), "
-            f"confidence {round(safe_float(item.get('confidence')) * 100)}%, box_2d {item.get('box_2d')}"
+            f"- #{idx} {item.get('item_name')} (conf {round(safe_float(item.get('confidence')) * 100)}%, "
+            f"box_2d {item.get('box_2d')})"
         )
-    lines.append(
-        "Instruksi: verifikasi ulang setiap deteksi YOLO26 di atas. Jika objeknya benar, sertakan dengan nama yang sama "
-        "dan box_2d yang sama atau lebih presisi. Jika salah label, beri nama yang benar. "
-        "Lalu WAJIB tambahkan seluruh makanan dan minuman lain yang terlihat tetapi belum terdeteksi YOLO26.\n"
-    )
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n"
 
 
 def describe_gemini_error(exc: Exception) -> str:
     """Short, user-facing reason for falling back to YOLO26 only. Never includes credentials."""
+    if isinstance(exc, json.JSONDecodeError):
+        return "Gemini gagal: respons JSON tidak valid atau terpotong setelah percobaan ulang. Hasil hanya dari YOLO26 lokal."
     status = _extract_http_status(exc)
     msg = str(exc)
     lowered = msg.lower()
@@ -204,7 +286,7 @@ def describe_gemini_error(exc: Exception) -> str:
 
 
 class GeminiService:
-    """Reusable multi-key Gemini Vision client with 400 minimal retry, key rotation, and model fallback."""
+    """Reusable multi-key Gemini Vision client with Gemini 3.x thinking fallback, JSON retry, key rotation, and model fallback."""
 
     def __init__(self, settings: Settings) -> None:
         self._candidates: List[str] = []
@@ -318,6 +400,14 @@ class GeminiService:
         lowered = str(exc).lower()
         return status == 400 or any(marker in lowered for marker in _BAD_REQUEST_MARKERS)
 
+    @classmethod
+    def _is_thinking_config_error(cls, exc: Exception) -> bool:
+        if isinstance(exc, TypeError):
+            return True
+        if "thinking" in str(exc).lower():
+            return True
+        return cls._is_bad_request(exc)
+
     @staticmethod
     def _is_timeout_error(exc: Exception) -> bool:
         if isinstance(exc, TimeoutError):
@@ -339,6 +429,9 @@ class GeminiService:
     @staticmethod
     def _build_generate_config(
         attempt_timeout_seconds: float,
+        *,
+        max_output_tokens: Optional[int] = GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+        use_thinking_level: bool = True,
         minimal: bool = False,
     ) -> Any:
         timeout_ms = min(
@@ -350,8 +443,14 @@ class GeminiService:
             kwargs["response_mime_type"] = "application/json"
             kwargs["response_schema"] = GeminiFoodAnalysis
             kwargs["temperature"] = 0.1
-            kwargs["max_output_tokens"] = 2048
-        if hasattr(types, "HttpOptions"):
+            if max_output_tokens is not None:
+                kwargs["max_output_tokens"] = max_output_tokens
+            if use_thinking_level and types is not None and hasattr(types, "ThinkingConfig"):
+                try:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+                except (TypeError, ValueError, AttributeError) as exc:
+                    logger.debug("Skipping ThinkingConfig(thinking_level='minimal'): %s", exc)
+        if types is not None and hasattr(types, "HttpOptions"):
             kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
         return types.GenerateContentConfig(**kwargs)
 
@@ -393,22 +492,29 @@ class GeminiService:
         logger.info("Discovered Gemini models: %s", ", ".join(ordered[:8]) or "(none)")
         return ordered
 
-    def _call_single_model(
+    def _invoke_generate_content(
         self,
         client: Any,
         key_idx: int,
         model_name: str,
-        jpeg_bytes: bytes,
+        image_part: Any,
         prompt: str,
         deadline: float,
+        *,
+        max_output_tokens: Optional[int],
+        use_thinking_level: bool,
     ) -> Any:
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
             raise _BudgetExhaustedError(f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui.")
 
         attempt_timeout = min(remaining, self._per_attempt_timeout_seconds)
-        config = self._build_generate_config(attempt_timeout_seconds=attempt_timeout, minimal=False)
-        image_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
+        config = self._build_generate_config(
+            attempt_timeout_seconds=attempt_timeout,
+            max_output_tokens=max_output_tokens,
+            use_thinking_level=use_thinking_level,
+            minimal=False,
+        )
         try:
             return client.models.generate_content(
                 model=model_name,
@@ -416,6 +522,36 @@ class GeminiService:
                 config=config,
             )
         except Exception as exc:
+            # Fallback 1: if thinking_config was rejected (400 / TypeError / "thinking"), retry same model without it.
+            if use_thinking_level and self._is_thinking_config_error(exc):
+                logger.warning(
+                    "Gemini thinking_config rejected (%s) on key[%d] model='%s' — retrying without thinking_config: %s",
+                    type(exc).__name__,
+                    key_idx,
+                    model_name,
+                    self._sanitize_error(exc),
+                )
+                remaining_no_think = deadline - time.monotonic()
+                if remaining_no_think <= 0.5:
+                    raise _BudgetExhaustedError(
+                        f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
+                    ) from exc
+                no_think_config = self._build_generate_config(
+                    attempt_timeout_seconds=min(remaining_no_think, self._per_attempt_timeout_seconds),
+                    max_output_tokens=max_output_tokens,
+                    use_thinking_level=False,
+                    minimal=False,
+                )
+                try:
+                    return client.models.generate_content(
+                        model=model_name,
+                        contents=[image_part, prompt],
+                        config=no_think_config,
+                    )
+                except Exception as no_think_exc:
+                    exc = no_think_exc
+
+            # Fallback 2: if a non-thinking 400 INVALID_ARGUMENT persists (e.g. schema rejected), retry minimal config.
             if not self._is_bad_request(exc):
                 raise
 
@@ -430,10 +566,14 @@ class GeminiService:
             )
             remaining_retry = deadline - time.monotonic()
             if remaining_retry <= 0.5:
-                raise _BudgetExhaustedError(f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui.") from exc
+                raise _BudgetExhaustedError(
+                    f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
+                ) from exc
 
             minimal_config = self._build_generate_config(
                 attempt_timeout_seconds=min(remaining_retry, self._per_attempt_timeout_seconds),
+                max_output_tokens=max_output_tokens,
+                use_thinking_level=False,
                 minimal=True,
             )
             minimal_prompt = prompt + GEMINI_MINIMAL_JSON_INSTRUCTION
@@ -443,6 +583,85 @@ class GeminiService:
                 config=minimal_config,
             )
 
+    def call_gemini_food_json(
+        self,
+        client: Any,
+        key_idx: int,
+        model_name: str,
+        jpeg_bytes: bytes,
+        prompt: str,
+        retry_prompt: str,
+        deadline: float,
+    ) -> Any:
+        """Call Gemini for food JSON with up to 2 attempts on JSONDecodeError/MAX_TOKENS.
+
+        Network, quota, and timeout errors propagate immediately for key rotation / model fallback.
+        """
+        image_part = (
+            types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
+            if types is not None and hasattr(types, "Part")
+            else jpeg_bytes
+        )
+        attempt_specs = (
+            (1, prompt, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, True),
+            (2, retry_prompt, None, False),
+        )
+        last_json_err: Optional[json.JSONDecodeError] = None
+
+        for attempt_num, current_prompt, max_tokens, use_thinking in attempt_specs:
+            response = self._invoke_generate_content(
+                client=client,
+                key_idx=key_idx,
+                model_name=model_name,
+                image_part=image_part,
+                prompt=current_prompt,
+                deadline=deadline,
+                max_output_tokens=max_tokens,
+                use_thinking_level=use_thinking,
+            )
+
+            finish_reason = _extract_finish_reason(response)
+            raw_text = _extract_raw_text(response)
+
+            if finish_reason.upper() == "MAX_TOKENS":
+                last_json_err = json.JSONDecodeError(
+                    "Response truncated (finish_reason=MAX_TOKENS)",
+                    raw_text,
+                    len(raw_text),
+                )
+                logger.warning(
+                    "Gemini JSON truncated | model='%s' | attempt=%d | finish_reason=%s | len=%d | err=%s | tail=%r",
+                    model_name,
+                    attempt_num,
+                    finish_reason,
+                    len(raw_text),
+                    last_json_err,
+                    raw_text[-300:],
+                )
+                continue
+
+            try:
+                if raw_text.strip():
+                    return parse_json_lenient(raw_text)
+                parsed_obj = getattr(response, "parsed", None)
+                if parsed_obj is not None and hasattr(parsed_obj, "items"):
+                    return parsed_obj.model_dump()
+                return parse_json_lenient(raw_text)
+            except json.JSONDecodeError as exc:
+                last_json_err = exc
+                logger.warning(
+                    "Gemini JSON parse failed | model='%s' | attempt=%d | finish_reason=%s | len=%d | err=%s | tail=%r",
+                    model_name,
+                    attempt_num,
+                    finish_reason,
+                    len(raw_text),
+                    exc,
+                    raw_text[-300:],
+                )
+                continue
+
+        raise last_json_err or json.JSONDecodeError("Failed to parse Gemini JSON response", "", 0)
+
     def _ordered_key_indices(self) -> List[int]:
         count = len(self._clients)
         if count == 0:
@@ -450,8 +669,14 @@ class GeminiService:
         start = self._active_key_idx % count
         return [(start + offset) % count for offset in range(count)]
 
-    def _generate_with_fallback(self, jpeg_bytes: bytes, prompt: str) -> Any:
+    def _generate_with_fallback(
+        self,
+        jpeg_bytes: bytes,
+        prompt: str,
+        retry_prompt: Optional[str] = None,
+    ) -> Any:
         deadline = time.monotonic() + self._timeout_seconds
+        effective_retry_prompt = retry_prompt or GEMINI_RETRY_FOOD_PROMPT
         ordered_models: List[str] = []
         if self._active_model:
             ordered_models.append(self._active_model)
@@ -463,7 +688,7 @@ class GeminiService:
         saw_not_found = False
         saw_timeout = False
 
-        def try_models(model_names: List[str]) -> Any:
+        def try_models(model_names: List[str]) -> Tuple[bool, Any]:
             nonlocal last_exc, saw_not_found, saw_timeout
             key_order = self._ordered_key_indices()
             for model_name in model_names:
@@ -477,26 +702,27 @@ class GeminiService:
                         last_exc = _BudgetExhaustedError(
                             f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
                         )
-                        return None
+                        return False, None
                     tried_pairs.add(pair)
                     client = self._clients[key_idx]
                     try:
-                        response = self._call_single_model(
+                        parsed_payload = self.call_gemini_food_json(
                             client=client,
                             key_idx=key_idx,
                             model_name=model_name,
                             jpeg_bytes=jpeg_bytes,
                             prompt=prompt,
+                            retry_prompt=effective_retry_prompt,
                             deadline=deadline,
                         )
                         if self._active_model != model_name or self._active_key_idx != key_idx:
                             logger.info("Gemini active route: key[%d] model='%s'", key_idx, model_name)
                         self._active_model = model_name
                         self._active_key_idx = key_idx
-                        return response
+                        return True, parsed_payload
                     except _BudgetExhaustedError as exc:
                         last_exc = exc
-                        return None
+                        return False, None
                     except Exception as exc:
                         status = _extract_http_status(exc)
                         safe_msg = self._sanitize_error(exc)
@@ -527,7 +753,7 @@ class GeminiService:
                                 last_exc = _BudgetExhaustedError(
                                     f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
                                 )
-                                return None
+                                return False, None
                             continue
                         if self._is_rotatable_key_error(exc):
                             logger.warning(
@@ -542,7 +768,7 @@ class GeminiService:
                                 last_exc = _BudgetExhaustedError(
                                     f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
                                 )
-                                return None
+                                return False, None
                             continue
                         logger.error(
                             "Gemini HTTP %s (%s) on key[%d] model='%s' — non-retryable error: %s",
@@ -553,10 +779,10 @@ class GeminiService:
                             safe_msg,
                         )
                         raise
-            return None
+            return False, None
 
-        response = try_models(ordered_models)
-        if response is None and (saw_not_found or saw_timeout) and (deadline - time.monotonic()) > 1.5:
+        ok, parsed_payload = try_models(ordered_models)
+        if not ok and (saw_not_found or saw_timeout) and (deadline - time.monotonic()) > 1.5:
             if self._active_model in unavailable_models:
                 self._active_model = None
             active_client = self.client
@@ -565,11 +791,11 @@ class GeminiService:
                 for n in self.discover_models(client=active_client, force=True, prefer_fast=True)
                 if n not in unavailable_models and n not in ordered_models
             ]
-            response = try_models(discovered[: self._max_discovery_attempts])
+            ok, parsed_payload = try_models(discovered[: self._max_discovery_attempts])
 
-        if response is None:
+        if not ok:
             raise last_exc or RuntimeError("Tidak ada model atau API key Gemini yang dapat dipakai.")
-        return response
+        return parsed_payload
 
     @staticmethod
     def _resolve_suggested_weight(
@@ -579,7 +805,7 @@ class GeminiService:
         catalog: Dict[str, Dict[str, Any]],
     ) -> int:
         """Ensure suggested_weight_g is a realistic positive integer via model, catalog, or bbox fallback."""
-        parsed_weight = safe_float(raw_weight, 0.0)
+        parsed_weight = _finite_float(raw_weight, 0.0)
         if 5.0 <= parsed_weight <= 1500.0:
             return int(round(parsed_weight))
 
@@ -595,43 +821,44 @@ class GeminiService:
 
         return VisionService.estimate_weight_from_box(box_2d, fallback_g=100)
 
-    def analyze_image(
-        self,
-        image: Image.Image,
+    @classmethod
+    def _normalize_detected_items(
+        cls,
+        parsed_payload: Any,
         catalog: Dict[str, Dict[str, Any]],
-        yolo_items: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        """Return every visible food/drink item with box, portion, and per-100g nutrition. Raises on failure."""
-        if not self.is_active:
-            raise RuntimeError("Gemini client tidak aktif.")
-
-        prompt = GEMINI_FOOD_PROMPT + build_yolo_context(yolo_items or [])
-        jpeg_bytes = _make_gemini_input_jpeg(image)
-        response = self._generate_with_fallback(jpeg_bytes=jpeg_bytes, prompt=prompt)
-
-        parsed = getattr(response, "parsed", None)
-        if parsed is not None and hasattr(parsed, "items"):
-            raw_items = [item.model_dump() for item in parsed.items]
-        else:
-            raw_items = _parse_gemini_json_list(getattr(response, "text", None)) or []
+        """Validate, clamp coordinates/weights/nutrition, and format Gemini items."""
+        raw_items: List[Dict[str, Any]] = []
+        if isinstance(parsed_payload, dict):
+            candidate = parsed_payload.get("items")
+            if not isinstance(candidate, list):
+                for value in parsed_payload.values():
+                    if isinstance(value, list):
+                        candidate = value
+                        break
+            if isinstance(candidate, list):
+                raw_items = [item for item in candidate if isinstance(item, dict)]
+        elif isinstance(parsed_payload, list):
+            raw_items = [item for item in parsed_payload if isinstance(item, dict)]
 
         formatted_items: List[Dict[str, Any]] = []
         for item in raw_items[:MAX_DETECTED_ITEMS]:
-            name = str(item.get("item_name") or "").strip()
+            name = str(item.get("item_name") or item.get("name") or "").strip()
             if not name:
                 continue
 
-            box_2d = VisionService.normalize_box_2d(item.get("box_2d"))
-            suggested_g = self._resolve_suggested_weight(name, item.get("suggested_weight_g"), box_2d, catalog)
+            box_2d = _clamp_box_2d(item.get("box_2d"))
+            raw_weight = item.get("suggested_weight_g", item.get("weight_g"))
+            suggested_g = cls._resolve_suggested_weight(name, raw_weight, box_2d, catalog)
 
-            kcal = round(max(0.0, safe_float(item.get("kcal_100g", item.get("calories_kcal")), 150.0)), 1)
-            protein = round(max(0.0, safe_float(item.get("protein_100g", item.get("protein_g")), 5.0)), 1)
-            carbs = round(max(0.0, safe_float(item.get("carbs_100g", item.get("carbs_g")), 20.0)), 1)
-            fat = round(max(0.0, safe_float(item.get("fat_100g", item.get("fat_g")), 5.0)), 1)
-            fiber = round(max(0.0, safe_float(item.get("fiber_100g", item.get("fiber_g")), 1.0)), 1)
-            sugar = round(max(0.0, safe_float(item.get("sugar_100g", item.get("sugar_g")), 1.0)), 1)
-            sodium = max(0, safe_int(item.get("sodium_100g", item.get("sodium_mg")), 200))
-            conf = min(1.0, max(0.5, safe_float(item.get("confidence"), 0.9)))
+            kcal = round(max(0.0, _finite_float(item.get("kcal_100g", item.get("calories_kcal")), 150.0)), 1)
+            protein = round(max(0.0, _finite_float(item.get("protein_100g", item.get("protein_g")), 5.0)), 1)
+            carbs = round(max(0.0, _finite_float(item.get("carbs_100g", item.get("carbs_g")), 20.0)), 1)
+            fat = round(max(0.0, _finite_float(item.get("fat_100g", item.get("fat_g")), 5.0)), 1)
+            fiber = round(max(0.0, _finite_float(item.get("fiber_100g", item.get("fiber_g")), 1.0)), 1)
+            sugar = round(max(0.0, _finite_float(item.get("sugar_100g", item.get("sugar_g")), 1.0)), 1)
+            sodium = max(0, int(round(max(0.0, _finite_float(item.get("sodium_100g", item.get("sodium_mg")), 200.0)))))
+            conf = min(1.0, max(0.0, _finite_float(item.get("confidence"), 0.9)))
 
             formatted_items.append(
                 {
@@ -660,3 +887,24 @@ class GeminiService:
                 }
             )
         return formatted_items
+
+    def analyze_image(
+        self,
+        image: Image.Image,
+        catalog: Dict[str, Dict[str, Any]],
+        yolo_items: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return every visible food/drink item with box, portion, and per-100g nutrition. Raises on failure."""
+        if not self.is_active:
+            raise RuntimeError("Gemini client tidak aktif.")
+
+        yolo_ctx = build_yolo_context(yolo_items or [])
+        prompt = GEMINI_FOOD_PROMPT + yolo_ctx
+        retry_prompt = GEMINI_RETRY_FOOD_PROMPT + yolo_ctx
+        jpeg_bytes = _make_gemini_input_jpeg(image)
+        parsed_payload = self._generate_with_fallback(
+            jpeg_bytes=jpeg_bytes,
+            prompt=prompt,
+            retry_prompt=retry_prompt,
+        )
+        return self._normalize_detected_items(parsed_payload, catalog)

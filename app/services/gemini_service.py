@@ -431,7 +431,7 @@ class GeminiService:
         attempt_timeout_seconds: float,
         *,
         max_output_tokens: Optional[int] = GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-        use_thinking_level: bool = True,
+        use_thinking_level: bool = False,
         minimal: bool = False,
     ) -> Any:
         timeout_ms = min(
@@ -522,8 +522,12 @@ class GeminiService:
                 config=config,
             )
         except Exception as exc:
-            # Fallback 1: if thinking_config was rejected (400 / TypeError / "thinking"), retry same model without it.
-            if use_thinking_level and self._is_thinking_config_error(exc):
+            # Fallback 1: if 400/TypeError mentions "thinking" (or thinking_config was sent and rejected),
+            # retry the same model without thinking_config while keeping response_schema.
+            is_thinking_err = "thinking" in str(exc).lower() or (
+                use_thinking_level and self._is_thinking_config_error(exc)
+            )
+            if is_thinking_err:
                 logger.warning(
                     "Gemini thinking_config rejected (%s) on key[%d] model='%s' — retrying without thinking_config: %s",
                     type(exc).__name__,
@@ -551,7 +555,8 @@ class GeminiService:
                 except Exception as no_think_exc:
                     exc = no_think_exc
 
-            # Fallback 2: if a non-thinking 400 INVALID_ARGUMENT persists (e.g. schema rejected), retry minimal config.
+            # Fallback 2: if a non-thinking 400 INVALID_ARGUMENT persists (e.g. schema/optional parameter rejected),
+            # retry once with minimal config (no response_schema, JSON instruction in prompt).
             if not self._is_bad_request(exc):
                 raise
 
@@ -603,7 +608,7 @@ class GeminiService:
             else jpeg_bytes
         )
         attempt_specs = (
-            (1, prompt, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, True),
+            (1, prompt, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, False),
             (2, retry_prompt, None, False),
         )
         last_json_err: Optional[json.JSONDecodeError] = None
@@ -739,6 +744,16 @@ class GeminiService:
                                 safe_msg,
                             )
                             break  # Skip remaining keys for a missing model; move to next model.
+                        if self._is_bad_request(exc):
+                            logger.warning(
+                                "Gemini HTTP %s (%s) on key[%d] model='%s' after minimal retry — trying next fallback model: %s",
+                                status or 400,
+                                type(exc).__name__,
+                                key_idx,
+                                model_name,
+                                safe_msg,
+                            )
+                            break  # Move to next fallback model rather than aborting all models.
                         if self._is_timeout_error(exc):
                             saw_timeout = True
                             logger.warning(

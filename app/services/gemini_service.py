@@ -325,10 +325,17 @@ class GeminiService:
             for idx, api_key in enumerate(configured_keys):
                 try:
                     try:
-                        http_options = types.HttpOptions(timeout=int(self._per_attempt_timeout_seconds * 1000))
+                        http_options = types.HttpOptions(
+                            api_version="v1beta",
+                            timeout=int(self._per_attempt_timeout_seconds * 1000),
+                        )
                         client = genai.Client(api_key=api_key, http_options=http_options)
                     except (TypeError, AttributeError):
-                        client = genai.Client(api_key=api_key)
+                        try:
+                            http_options = types.HttpOptions(timeout=int(self._per_attempt_timeout_seconds * 1000))
+                            client = genai.Client(api_key=api_key, http_options=http_options)
+                        except (TypeError, AttributeError):
+                            client = genai.Client(api_key=api_key)
                     self._clients.append(client)
                     self._api_keys.append(api_key)
                 except Exception as exc:
@@ -400,14 +407,6 @@ class GeminiService:
         lowered = str(exc).lower()
         return status == 400 or any(marker in lowered for marker in _BAD_REQUEST_MARKERS)
 
-    @classmethod
-    def _is_thinking_config_error(cls, exc: Exception) -> bool:
-        if isinstance(exc, TypeError):
-            return True
-        if "thinking" in str(exc).lower():
-            return True
-        return cls._is_bad_request(exc)
-
     @staticmethod
     def _is_timeout_error(exc: Exception) -> bool:
         if isinstance(exc, TimeoutError):
@@ -431,27 +430,28 @@ class GeminiService:
         attempt_timeout_seconds: float,
         *,
         max_output_tokens: Optional[int] = GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-        use_thinking_level: bool = False,
-        minimal: bool = False,
+        use_response_schema: bool = True,
+        use_response_mime_type: bool = True,
     ) -> Any:
+        """Build GenerateContentConfig without thinking_config/thinking_budget for broad Gemini compatibility."""
         timeout_ms = min(
             int(GEMINI_MAX_ATTEMPT_TIMEOUT_SECONDS * 1000),
             max(1000, int(attempt_timeout_seconds * 1000)),
         )
-        kwargs: Dict[str, Any] = {}
-        if not minimal:
+        kwargs: Dict[str, Any] = {
+            "temperature": 0.1,
+        }
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        if use_response_mime_type:
             kwargs["response_mime_type"] = "application/json"
-            kwargs["response_schema"] = GeminiFoodAnalysis
-            kwargs["temperature"] = 0.1
-            if max_output_tokens is not None:
-                kwargs["max_output_tokens"] = max_output_tokens
-            if use_thinking_level and types is not None and hasattr(types, "ThinkingConfig"):
-                try:
-                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
-                except (TypeError, ValueError, AttributeError) as exc:
-                    logger.debug("Skipping ThinkingConfig(thinking_level='minimal'): %s", exc)
+            if use_response_schema:
+                kwargs["response_schema"] = GeminiFoodAnalysis
         if types is not None and hasattr(types, "HttpOptions"):
-            kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
+            try:
+                kwargs["http_options"] = types.HttpOptions(api_version="v1beta", timeout=timeout_ms)
+            except TypeError:
+                kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
         return types.GenerateContentConfig(**kwargs)
 
     def discover_models(
@@ -502,91 +502,59 @@ class GeminiService:
         deadline: float,
         *,
         max_output_tokens: Optional[int],
-        use_thinking_level: bool,
     ) -> Any:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.5:
-            raise _BudgetExhaustedError(f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui.")
-
-        attempt_timeout = min(remaining, self._per_attempt_timeout_seconds)
-        config = self._build_generate_config(
-            attempt_timeout_seconds=attempt_timeout,
-            max_output_tokens=max_output_tokens,
-            use_thinking_level=use_thinking_level,
-            minimal=False,
+        """Invoke generate_content with 3-tier graceful degradation on HTTP 400 INVALID_ARGUMENT:
+        A) flat response_schema + response_mime_type="application/json" (no thinking_config)
+        B) no response_schema + response_mime_type="application/json" + prompt JSON instruction
+        C) no response_mime_type + no response_schema (pure prompt JSON instruction)
+        """
+        tiers = (
+            ("schema+json", True, True, prompt),
+            ("json_only", False, True, prompt + GEMINI_MINIMAL_JSON_INSTRUCTION),
+            ("prompt_only", False, False, prompt + GEMINI_MINIMAL_JSON_INSTRUCTION),
         )
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=[image_part, prompt],
-                config=config,
-            )
-        except Exception as exc:
-            # Fallback 1: if 400/TypeError mentions "thinking" (or thinking_config was sent and rejected),
-            # retry the same model without thinking_config while keeping response_schema.
-            is_thinking_err = "thinking" in str(exc).lower() or (
-                use_thinking_level and self._is_thinking_config_error(exc)
-            )
-            if is_thinking_err:
-                logger.warning(
-                    "Gemini thinking_config rejected (%s) on key[%d] model='%s' — retrying without thinking_config: %s",
-                    type(exc).__name__,
-                    key_idx,
-                    model_name,
-                    self._sanitize_error(exc),
-                )
-                remaining_no_think = deadline - time.monotonic()
-                if remaining_no_think <= 0.5:
-                    raise _BudgetExhaustedError(
-                        f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
-                    ) from exc
-                no_think_config = self._build_generate_config(
-                    attempt_timeout_seconds=min(remaining_no_think, self._per_attempt_timeout_seconds),
-                    max_output_tokens=max_output_tokens,
-                    use_thinking_level=False,
-                    minimal=False,
-                )
-                try:
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=[image_part, prompt],
-                        config=no_think_config,
-                    )
-                except Exception as no_think_exc:
-                    exc = no_think_exc
+        last_400: Optional[Exception] = None
 
-            # Fallback 2: if a non-thinking 400 INVALID_ARGUMENT persists (e.g. schema/optional parameter rejected),
-            # retry once with minimal config (no response_schema, JSON instruction in prompt).
-            if not self._is_bad_request(exc):
+        for tier_idx, (tier_label, use_schema, use_mime, tier_prompt) in enumerate(tiers):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                raise _BudgetExhaustedError(f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui.")
+
+            attempt_timeout = min(remaining, self._per_attempt_timeout_seconds)
+            config = self._build_generate_config(
+                attempt_timeout_seconds=attempt_timeout,
+                max_output_tokens=max_output_tokens,
+                use_response_schema=use_schema,
+                use_response_mime_type=use_mime,
+            )
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=[image_part, tier_prompt],
+                    config=config,
+                )
+            except Exception as exc:
+                if not self._is_bad_request(exc):
+                    raise
+                last_400 = exc
+                status = _extract_http_status(exc)
+                has_next_tier = tier_idx + 1 < len(tiers)
+                if has_next_tier:
+                    next_label = tiers[tier_idx + 1][0]
+                    logger.warning(
+                        "Gemini HTTP %s (%s) on key[%d] model='%s' tier=%s — degrading to tier=%s: %s",
+                        status or 400,
+                        type(exc).__name__,
+                        key_idx,
+                        model_name,
+                        tier_label,
+                        next_label,
+                        self._sanitize_error(exc),
+                    )
+                    continue
                 raise
 
-            status = _extract_http_status(exc)
-            logger.warning(
-                "Gemini HTTP %s (%s) on key[%d] model='%s' — retrying once with minimal config: %s",
-                status or 400,
-                type(exc).__name__,
-                key_idx,
-                model_name,
-                self._sanitize_error(exc),
-            )
-            remaining_retry = deadline - time.monotonic()
-            if remaining_retry <= 0.5:
-                raise _BudgetExhaustedError(
-                    f"Total batas waktu Gemini ({self._timeout_seconds}s) terlampaui."
-                ) from exc
-
-            minimal_config = self._build_generate_config(
-                attempt_timeout_seconds=min(remaining_retry, self._per_attempt_timeout_seconds),
-                max_output_tokens=max_output_tokens,
-                use_thinking_level=False,
-                minimal=True,
-            )
-            minimal_prompt = prompt + GEMINI_MINIMAL_JSON_INSTRUCTION
-            return client.models.generate_content(
-                model=model_name,
-                contents=[image_part, minimal_prompt],
-                config=minimal_config,
-            )
+        raise last_400 or RuntimeError("Gemini request gagal pada seluruh tier konfigurasi.")
 
     def call_gemini_food_json(
         self,
@@ -608,12 +576,12 @@ class GeminiService:
             else jpeg_bytes
         )
         attempt_specs = (
-            (1, prompt, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, False),
-            (2, retry_prompt, None, False),
+            (1, prompt, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+            (2, retry_prompt, None),
         )
         last_json_err: Optional[json.JSONDecodeError] = None
 
-        for attempt_num, current_prompt, max_tokens, use_thinking in attempt_specs:
+        for attempt_num, current_prompt, max_tokens in attempt_specs:
             response = self._invoke_generate_content(
                 client=client,
                 key_idx=key_idx,
@@ -622,7 +590,6 @@ class GeminiService:
                 prompt=current_prompt,
                 deadline=deadline,
                 max_output_tokens=max_tokens,
-                use_thinking_level=use_thinking,
             )
 
             finish_reason = _extract_finish_reason(response)
@@ -690,11 +657,10 @@ class GeminiService:
         tried_pairs: Set[Tuple[int, str]] = set()
         unavailable_models: Set[str] = set()
         last_exc: Optional[Exception] = None
-        saw_not_found = False
-        saw_timeout = False
+        saw_discovery_trigger = False
 
         def try_models(model_names: List[str]) -> Tuple[bool, Any]:
-            nonlocal last_exc, saw_not_found, saw_timeout
+            nonlocal last_exc, saw_discovery_trigger
             key_order = self._ordered_key_indices()
             for model_name in model_names:
                 if model_name in unavailable_models:
@@ -733,7 +699,7 @@ class GeminiService:
                         safe_msg = self._sanitize_error(exc)
                         last_exc = exc
                         if self._is_model_unavailable(exc):
-                            saw_not_found = True
+                            saw_discovery_trigger = True
                             unavailable_models.add(model_name)
                             logger.warning(
                                 "Gemini HTTP %s (%s) on key[%d] model='%s' — model unavailable, trying next model: %s",
@@ -745,8 +711,10 @@ class GeminiService:
                             )
                             break  # Skip remaining keys for a missing model; move to next model.
                         if self._is_bad_request(exc):
+                            saw_discovery_trigger = True
+                            unavailable_models.add(model_name)
                             logger.warning(
-                                "Gemini HTTP %s (%s) on key[%d] model='%s' after minimal retry — trying next fallback model: %s",
+                                "Gemini HTTP %s (%s) on key[%d] model='%s' after all config tiers — trying next fallback model: %s",
                                 status or 400,
                                 type(exc).__name__,
                                 key_idx,
@@ -755,7 +723,7 @@ class GeminiService:
                             )
                             break  # Move to next fallback model rather than aborting all models.
                         if self._is_timeout_error(exc):
-                            saw_timeout = True
+                            saw_discovery_trigger = True
                             logger.warning(
                                 "Gemini HTTP %s (%s) on key[%d] model='%s' — rotating key/model: %s",
                                 status or 504,
@@ -771,6 +739,7 @@ class GeminiService:
                                 return False, None
                             continue
                         if self._is_rotatable_key_error(exc):
+                            saw_discovery_trigger = True
                             logger.warning(
                                 "Gemini HTTP %s (%s) on key[%d] model='%s' — rotating to next API key/model: %s",
                                 status or "?",
@@ -797,7 +766,7 @@ class GeminiService:
             return False, None
 
         ok, parsed_payload = try_models(ordered_models)
-        if not ok and (saw_not_found or saw_timeout) and (deadline - time.monotonic()) > 1.5:
+        if not ok and saw_discovery_trigger and (deadline - time.monotonic()) > 1.5:
             if self._active_model in unavailable_models:
                 self._active_model = None
             active_client = self.client
